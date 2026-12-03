@@ -949,16 +949,24 @@ where
             validators,
             headers,
         } = hit;
+        // the formatted value of the default disposition is kept by the cache entry
+        let disposition = self
+            .mime_override
+            .as_ref()
+            .map(|mime_override| mime_override(&headers.content_type.type_()));
         let overridden;
-        let content_disposition = match self.mime_override {
-            Some(ref mime_override) => {
+        let (content_disposition, content_disposition_value) = match disposition {
+            Some(disposition) if disposition != headers.content_disposition.disposition => {
                 overridden = header::ContentDisposition {
-                    disposition: mime_override(&headers.content_type.type_()),
+                    disposition,
                     parameters: headers.content_disposition.parameters.clone(),
                 };
-                &overridden
+                (&overridden, None)
             }
-            None => &headers.content_disposition,
+            _ => (
+                &headers.content_disposition,
+                headers.content_disposition_value.as_ref(),
+            ),
         };
         let repr = named::Repr {
             md: &md,
@@ -968,6 +976,7 @@ where
             status_code: StatusCode::OK,
             content_type: &headers.content_type,
             content_disposition,
+            content_disposition_value,
             encoding: None,
             precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -1071,8 +1080,8 @@ where
         match target {
             Ok(Target::File(mut named_file)) => {
                 if let Some(ref mime_override) = self.mime_override {
-                    let new_disposition = mime_override(&named_file.content_type.type_());
-                    named_file.content_disposition.disposition = new_disposition;
+                    named_file
+                        .set_disposition_type(mime_override(&named_file.content_type.type_()));
                 }
 
                 named_file.flags = self.file_flags.clone();
@@ -1494,6 +1503,8 @@ struct Hit {
 struct FileHeaders {
     content_type: mime::Mime,
     content_disposition: header::ContentDisposition,
+    /// Formatted `content_disposition`, `None` if it is not a valid header value.
+    content_disposition_value: Option<HeaderValue>,
 }
 
 /// A cached regular file, either the requested one or a precompressed sibling.
@@ -1630,6 +1641,7 @@ impl CachedFile {
                 );
                 file.precompressed = precompressed;
                 file.use_validators(validators);
+                file.use_content_disposition_value(self.headers.content_disposition_value.clone());
                 Some(Target::File(Box::new(file)))
             }
         }
@@ -1701,11 +1713,13 @@ impl MetaCache {
     ) -> Option<Target> {
         let now = ntex::time::now();
         let (content_type, content_disposition) = named::content_type_and_disposition(path).ok()?;
+        let content_disposition_value = HeaderValue::try_from(content_disposition.to_string()).ok();
         let mut entry = CachedFile {
             file: Variant::new(path.to_path_buf(), file_id(md)?),
             headers: Arc::new(FileHeaders {
                 content_type,
                 content_disposition,
+                content_disposition_value,
             }),
             siblings: [Sibling::Unknown, Sibling::Unknown, Sibling::Unknown],
             expires: now + self.ttl,
@@ -4558,6 +4572,59 @@ mod tests {
             header(&resp, CONTENT_DISPOSITION).as_deref(),
             Some("attachment; filename=\"a.txt\"")
         );
+    }
+
+    /// STATEMENT: A file read from disk through a metadata cache entry has the same
+    /// `Content-Disposition` as without the cache, and a `mime_override` that changes
+    /// the disposition type is applied to it, also by a clone sharing the cache.
+    ///
+    /// HOW:
+    /// - With the content cache disabled, request `a.txt` and `b.bin` twice each, so
+    ///   the first request creates the entry and the second opens the file from it.
+    ///   Check the bodies are not in memory and `Content-Disposition` is `inline` for
+    ///   `a.txt` and `attachment` for `b.bin`, as from a service without the metadata
+    ///   cache.
+    /// - Request both twice from a clone with a `mime_override` that makes every file
+    ///   `inline`, which opens them from the same 2 entries, and check both are `inline`.
+    #[cfg(unix)]
+    #[ntex::test]
+    async fn metadata_cache_keeps_content_disposition() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "text").unwrap();
+        fs::write(root.path().join("b.bin"), "bytes").unwrap();
+        let uncached = Files::new("/", root.path()).metadata_cache(0, Millis(60_000));
+        let uncached = test::init_service(App::new().service(uncached)).await;
+        let disposition = |resp: &http::Response| {
+            resp.headers()
+                .get(http::header::CONTENT_DISPOSITION)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+
+        let files = Files::new("/", root.path()).content_cache(0, 0);
+        let inline = files
+            .clone()
+            .mime_override(|_| header::DispositionType::Inline);
+        for (files, b_bin) in [(files, "attachment"), (inline, "inline")] {
+            let srv = test::init_service(App::new().service(files.clone())).await;
+            for (name, expected) in [("a.txt", "inline"), ("b.bin", b_bin)] {
+                let expected = format!("{expected}; filename=\"{name}\"");
+                let uri = format!("/{name}");
+                for _ in 0..2 {
+                    let req = TestRequest::with_uri(&uri).to_request();
+                    let resp = test::call_service(&srv, req).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert!(!in_memory(&resp));
+                    assert_eq!(disposition(&resp).as_deref(), Some(expected.as_str()));
+                }
+            }
+            assert_eq!(cached(&files), 2);
+        }
+        for (name, expected) in [("a.txt", "inline"), ("b.bin", "attachment")] {
+            let req = TestRequest::with_uri(&format!("/{name}")).to_request();
+            let resp = test::call_service(&uncached, req).await;
+            let expected = format!("{expected}; filename=\"{name}\"");
+            assert_eq!(disposition(&resp).as_deref(), Some(expected.as_str()));
+        }
     }
 
     /// STATEMENT: A file served from memory is served with its new bytes as soon as it is
