@@ -1,5 +1,9 @@
 # Changes
 
+## [4.8.1] - 2026-12-03
+
+* The `Files` metadata cache keeps the formatted `Content-Disposition` header value of each file
+
 ## [4.8.0] - 2026-11-26
 
 * `Files` keeps the contents of small unchanged files in memory per worker, checked against the file's status on each request, enabled by default for files up to 128 KiB and 16 MiB in total; add `Files::content_cache` to configure or disable it

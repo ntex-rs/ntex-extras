@@ -63,6 +63,9 @@ pub struct NamedFile {
     pub(crate) status_code: StatusCode,
     pub(crate) content_type: mime::Mime,
     pub(crate) content_disposition: header::ContentDisposition,
+    /// Formatted `content_disposition` from the metadata cache, see
+    /// [`Self::use_content_disposition_value`].
+    content_disposition_value: Option<HeaderValue>,
     pub(crate) encoding: Option<ContentEncoding>,
     /// Encoding of the file bytes, sent as `Content-Encoding` as is.
     pub(crate) precompressed: Option<ContentEncoding>,
@@ -238,6 +241,7 @@ impl NamedFile {
             file,
             content_type,
             content_disposition,
+            content_disposition_value: None,
             md,
             modified,
             etag: None,
@@ -253,6 +257,21 @@ impl NamedFile {
     /// Serves `validators`, which must be computed from this file version.
     pub(crate) fn use_validators(&mut self, validators: Arc<Validators>) {
         self.validators = Some(validators);
+    }
+
+    /// Serves `value`, which must be the formatted `content_disposition`, as `Content-Disposition`.
+    pub(crate) fn use_content_disposition_value(&mut self, value: Option<HeaderValue>) {
+        self.content_disposition_value = value;
+    }
+
+    /// Sets the type of `Content-Disposition`.
+    ///
+    /// Keeps the formatted value if the type is unchanged.
+    pub(crate) fn set_disposition_type(&mut self, disposition: header::DispositionType) {
+        if self.content_disposition.disposition != disposition {
+            self.content_disposition.disposition = disposition;
+            self.content_disposition_value = None;
+        }
     }
 
     /// Opens `path` read-only and constructs a [`NamedFile`] with that path.
@@ -373,6 +392,7 @@ impl NamedFile {
     #[inline]
     pub fn set_content_disposition(mut self, cd: header::ContentDisposition) -> Self {
         self.content_disposition = cd;
+        self.content_disposition_value = None;
         self.flags.insert(Flags::CONTENT_DISPOSITION);
         self
     }
@@ -539,6 +559,7 @@ impl NamedFile {
             status_code: self.status_code,
             content_type: &self.content_type,
             content_disposition: &self.content_disposition,
+            content_disposition_value: self.content_disposition_value.as_ref(),
             encoding: self.encoding,
             precompressed: self.precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -566,6 +587,8 @@ pub(crate) struct Repr<'a> {
     pub(crate) status_code: StatusCode,
     pub(crate) content_type: &'a mime::Mime,
     pub(crate) content_disposition: &'a header::ContentDisposition,
+    /// The formatted `content_disposition`, if it is known.
+    pub(crate) content_disposition_value: Option<&'a HeaderValue>,
     pub(crate) encoding: Option<ContentEncoding>,
     pub(crate) precompressed: Option<ContentEncoding>,
     pub(crate) read_mode_threshold: u64,
@@ -573,6 +596,21 @@ pub(crate) struct Repr<'a> {
 }
 
 impl Repr<'_> {
+    /// Adds `Content-Disposition` to `resp` if it is enabled.
+    fn add_content_disposition(&self, resp: &mut web::HttpResponseBuilder) {
+        if !self.flags.contains(Flags::CONTENT_DISPOSITION) {
+            return;
+        }
+        if let Some(value) = self.content_disposition_value {
+            resp.header(http::header::CONTENT_DISPOSITION, value.clone());
+        } else {
+            resp.header(
+                http::header::CONTENT_DISPOSITION,
+                self.content_disposition.to_string(),
+            );
+        }
+    }
+
     fn content_type_value(&self) -> String {
         if self.flags.contains(Flags::PREFER_UTF8) {
             utf8_text(self.content_type).map_or_else(|| self.content_type.to_string(), String::from)
@@ -586,12 +624,7 @@ impl Repr<'_> {
 pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) -> HttpResponse {
     if repr.status_code != StatusCode::OK {
         let mut resp = HttpResponse::builder(repr.status_code);
-        if repr.flags.contains(Flags::CONTENT_DISPOSITION) {
-            resp.header(
-                http::header::CONTENT_DISPOSITION,
-                repr.content_disposition.to_string(),
-            );
-        }
+        repr.add_content_disposition(&mut resp);
         if let Some(current_encoding) = repr.encoding {
             resp.encoding(current_encoding);
         }
@@ -692,12 +725,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
     let range_allowed = if_range_matches(etag, last_modified, req);
 
     let mut resp = HttpResponse::builder(repr.status_code);
-    if repr.flags.contains(Flags::CONTENT_DISPOSITION) {
-        resp.header(
-            http::header::CONTENT_DISPOSITION,
-            repr.content_disposition.to_string(),
-        );
-    }
+    repr.add_content_disposition(&mut resp);
     // default compressing
     if let Some(current_encoding) = repr.encoding {
         resp.encoding(current_encoding);
@@ -1163,6 +1191,40 @@ mod tests {
         assert_eq!(file.content_type(), &mime::TEXT_PLAIN);
         assert_eq!(file.content_disposition(), &cd);
         assert_eq!(file.content_encoding(), Some(ContentEncoding::Gzip));
+    }
+
+    /// STATEMENT: `set_content_disposition` replaces a formatted `Content-Disposition`
+    /// value from the metadata cache, so the new disposition is served.
+    ///
+    /// HOW:
+    /// - Open `a.txt` and give it the formatted value of its default disposition,
+    ///   `inline; filename="a.txt"`.
+    /// - Set an `attachment` disposition named `b.txt` and check the response has
+    ///   `attachment; filename="b.txt"`.
+    #[ntex::test]
+    async fn set_content_disposition_replaces_formatted_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, b"a").unwrap();
+        let mut file = NamedFile::open(&path).unwrap();
+        let value = HeaderValue::try_from(file.content_disposition().to_string()).unwrap();
+        assert_eq!(value.to_str().unwrap(), "inline; filename=\"a.txt\"");
+        file.use_content_disposition_value(Some(value));
+
+        let cd = header::ContentDisposition {
+            disposition: header::DispositionType::Attachment,
+            parameters: vec![header::DispositionParam::Filename("b.txt".into())],
+        };
+        let req = TestRequest::default().to_http_request();
+        let resp = file.set_content_disposition(cd).into_response(&req);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "attachment; filename=\"b.txt\""
+        );
     }
 
     #[ntex::test]
