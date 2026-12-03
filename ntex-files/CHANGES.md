@@ -8,6 +8,10 @@
 
 * Format quoted `Content-Disposition` parameters without `regex`; the `regex` dependency is removed
 
+* Escape the control bytes 0x0A-0x0F in quoted `Content-Disposition` parameters like the other control bytes except horizontal tab
+
+* `Files` with a `mime_override` formats a changed `Content-Disposition` type without copying the file's headers
+
 ## [4.8.1] - 2026-12-03
 
 * The `Files` metadata cache keeps the formatted `Content-Disposition` header value of each file

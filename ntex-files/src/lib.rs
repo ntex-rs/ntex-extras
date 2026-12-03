@@ -954,15 +954,6 @@ where
             .mime_override
             .as_ref()
             .map(|mime_override| mime_override(&headers.content_type.type_()));
-        let overridden = match disposition {
-            Some(disposition) if disposition != headers.content_disposition.disposition => {
-                Some(header::ContentDisposition {
-                    disposition,
-                    parameters: headers.content_disposition.parameters.clone(),
-                })
-            }
-            _ => None,
-        };
         let repr = named::Repr {
             md: &md,
             modified: md.modified().ok(),
@@ -970,7 +961,7 @@ where
             flags: &self.file_flags,
             status_code: StatusCode::OK,
             headers: &headers,
-            content_disposition: overridden.as_ref(),
+            disposition: disposition.as_ref(),
             encoding: None,
             precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -1073,15 +1064,15 @@ where
 
         match target {
             Ok(Target::File(mut named_file)) => {
-                if let Some(ref mime_override) = self.mime_override {
-                    named_file
-                        .set_disposition_type(mime_override(&named_file.content_type().type_()));
-                }
+                let disposition = self
+                    .mime_override
+                    .as_ref()
+                    .map(|mime_override| mime_override(&named_file.content_type().type_()));
 
                 named_file.flags = self.file_flags.clone();
                 named_file.read_mode_threshold = self.read_mode_threshold;
                 let (req, _, _) = req.into_parts();
-                let mut resp = (*named_file).into_response(&req);
+                let mut resp = (*named_file).into_response_with(&req, disposition.as_ref());
                 self.add_vary(&mut resp);
                 Ok(WebResponse::new(resp, req))
             }

@@ -306,17 +306,6 @@ impl NamedFile {
         self.validators = Some(validators);
     }
 
-    /// Sets the type of `Content-Disposition`.
-    ///
-    /// Keeps the formatted value if the type is unchanged.
-    pub(crate) fn set_disposition_type(&mut self, disposition: header::DispositionType) {
-        if self.headers.content_disposition.disposition != disposition {
-            let headers = Arc::make_mut(&mut self.headers);
-            headers.content_disposition.disposition = disposition;
-            headers.content_disposition_value = None;
-        }
-    }
-
     /// Opens `path` read-only and constructs a [`NamedFile`] with that path.
     ///
     /// This synchronous operation follows symlinks and does not perform the
@@ -597,6 +586,16 @@ impl NamedFile {
     /// These responses have no file body. A non-OK configured status bypasses
     /// these checks; see [`Self::set_status_code`].
     pub fn into_response(self, req: &HttpRequest) -> HttpResponse {
+        self.into_response_with(req, None)
+    }
+
+    /// Builds the response of [`Self::into_response`], with the `Content-Disposition` type
+    /// `disposition` instead of the file's own if it is set.
+    pub(crate) fn into_response_with(
+        self,
+        req: &HttpRequest,
+        disposition: Option<&header::DispositionType>,
+    ) -> HttpResponse {
         let repr = Repr {
             md: &self.md,
             modified: self.modified,
@@ -604,7 +603,7 @@ impl NamedFile {
             flags: &self.flags,
             status_code: self.status_code,
             headers: &self.headers,
-            content_disposition: None,
+            disposition,
             encoding: self.encoding,
             precompressed: self.precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -631,8 +630,9 @@ pub(crate) struct Repr<'a> {
     pub(crate) flags: &'a Flags,
     pub(crate) status_code: StatusCode,
     pub(crate) headers: &'a FileHeaders,
-    /// Replaces `headers.content_disposition` and its formatted value.
-    pub(crate) content_disposition: Option<&'a header::ContentDisposition>,
+    /// Replaces the type of `headers.content_disposition`; a different type is formatted for
+    /// each response.
+    pub(crate) disposition: Option<&'a header::DispositionType>,
     pub(crate) encoding: Option<ContentEncoding>,
     pub(crate) precompressed: Option<ContentEncoding>,
     pub(crate) read_mode_threshold: u64,
@@ -646,13 +646,14 @@ impl Repr<'_> {
             return;
         }
         let headers = self.headers;
-        match (self.content_disposition, &headers.content_disposition_value) {
-            (Some(cd), _) => resp.header(http::header::CONTENT_DISPOSITION, cd.to_string()),
+        let cd = &headers.content_disposition;
+        let disposition = self.disposition.filter(|d| **d != cd.disposition);
+        match (disposition, &headers.content_disposition_value) {
+            (Some(d), _) => {
+                resp.header(http::header::CONTENT_DISPOSITION, cd.to_string_with_type(d))
+            }
             (None, Some(value)) => resp.header(http::header::CONTENT_DISPOSITION, value.clone()),
-            (None, None) => resp.header(
-                http::header::CONTENT_DISPOSITION,
-                headers.content_disposition.to_string(),
-            ),
+            (None, None) => resp.header(http::header::CONTENT_DISPOSITION, cd.to_string()),
         };
     }
 
