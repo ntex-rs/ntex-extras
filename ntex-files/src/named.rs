@@ -61,17 +61,72 @@ pub struct NamedFile {
     pub(crate) md: Metadata,
     pub(crate) flags: Flags,
     pub(crate) status_code: StatusCode,
-    pub(crate) content_type: mime::Mime,
-    pub(crate) content_disposition: header::ContentDisposition,
-    /// Formatted `content_disposition` from the metadata cache, see
-    /// [`Self::use_content_disposition_value`].
-    content_disposition_value: Option<HeaderValue>,
+    /// Shared with the metadata cache entry the file is opened from, copied on write.
+    headers: Arc<FileHeaders>,
     pub(crate) encoding: Option<ContentEncoding>,
     /// Encoding of the file bytes, sent as `Content-Encoding` as is.
     pub(crate) precompressed: Option<ContentEncoding>,
     pub(crate) read_mode_threshold: u64,
     /// Validators of `md` shared through the metadata cache, see [`Self::use_validators`].
     validators: Option<Arc<Validators>>,
+}
+
+/// `Content-Type` and `Content-Disposition` of a [`NamedFile`], optionally with their
+/// header values formatted in advance.
+#[derive(Clone, Debug)]
+pub(crate) struct FileHeaders {
+    pub(crate) content_type: mime::Mime,
+    pub(crate) content_disposition: header::ContentDisposition,
+    /// Values of `content_type`, `None` if they are formatted for each response.
+    content_type_values: Option<ContentTypeValues>,
+    /// Formatted `content_disposition`, `None` if it is formatted for each response.
+    content_disposition_value: Option<HeaderValue>,
+}
+
+/// `Content-Type` header values of a content type.
+#[derive(Clone, Debug)]
+struct ContentTypeValues {
+    plain: HeaderValue,
+    /// The UTF-8 charset variant sent with [`NamedFile::prefer_utf8`], see [`utf8_text`].
+    utf8: Option<HeaderValue>,
+}
+
+impl FileHeaders {
+    /// Returns headers that are formatted for each response.
+    pub(crate) fn new(
+        content_type: mime::Mime,
+        content_disposition: header::ContentDisposition,
+    ) -> Self {
+        FileHeaders {
+            content_type,
+            content_disposition,
+            content_type_values: None,
+            content_disposition_value: None,
+        }
+    }
+
+    /// Returns headers with their values formatted once, for headers shared by many responses.
+    ///
+    /// A value that is not a valid header value is formatted for each response.
+    pub(crate) fn formatted(
+        content_type: mime::Mime,
+        content_disposition: header::ContentDisposition,
+    ) -> Self {
+        let content_type_values =
+            HeaderValue::try_from(content_type.to_string())
+                .ok()
+                .map(|plain| ContentTypeValues {
+                    plain,
+                    utf8: utf8_text(&content_type).map(HeaderValue::from_static),
+                });
+        let content_disposition_value = HeaderValue::try_from(content_disposition.to_string()).ok();
+        FileHeaders {
+            content_type,
+            content_disposition,
+            content_type_values,
+            content_disposition_value,
+        }
+    }
 }
 
 /// The computed `ETag` and `Last-Modified` validators of a file version with their header values.
@@ -218,13 +273,8 @@ impl NamedFile {
         let path = path.as_ref().to_path_buf();
         let (content_type, content_disposition) = content_type_and_disposition(&path)?;
         let md = file.metadata()?;
-        Ok(Self::from_parts(
-            path,
-            file,
-            md,
-            content_type,
-            content_disposition,
-        ))
+        let headers = FileHeaders::new(content_type, content_disposition);
+        Ok(Self::from_parts(path, file, md, Arc::new(headers)))
     }
 
     /// Creates a response file from parts computed by [`Self::from_file`].
@@ -232,16 +282,13 @@ impl NamedFile {
         path: PathBuf,
         file: File,
         md: Metadata,
-        content_type: mime::Mime,
-        content_disposition: header::ContentDisposition,
+        headers: Arc<FileHeaders>,
     ) -> NamedFile {
         let modified = md.modified().ok();
         NamedFile {
             path,
             file,
-            content_type,
-            content_disposition,
-            content_disposition_value: None,
+            headers,
             md,
             modified,
             etag: None,
@@ -259,18 +306,14 @@ impl NamedFile {
         self.validators = Some(validators);
     }
 
-    /// Serves `value`, which must be the formatted `content_disposition`, as `Content-Disposition`.
-    pub(crate) fn use_content_disposition_value(&mut self, value: Option<HeaderValue>) {
-        self.content_disposition_value = value;
-    }
-
     /// Sets the type of `Content-Disposition`.
     ///
     /// Keeps the formatted value if the type is unchanged.
     pub(crate) fn set_disposition_type(&mut self, disposition: header::DispositionType) {
-        if self.content_disposition.disposition != disposition {
-            self.content_disposition.disposition = disposition;
-            self.content_disposition_value = None;
+        if self.headers.content_disposition.disposition != disposition {
+            let headers = Arc::make_mut(&mut self.headers);
+            headers.content_disposition.disposition = disposition;
+            headers.content_disposition_value = None;
         }
     }
 
@@ -341,7 +384,7 @@ impl NamedFile {
     /// still be added to the header for text types.
     #[inline]
     pub fn content_type(&self) -> &mime::Mime {
-        &self.content_type
+        &self.headers.content_type
     }
 
     /// Returns the `Content-Disposition` value used when serving this file.
@@ -350,7 +393,7 @@ impl NamedFile {
     /// [`Self::disable_content_disposition`].
     #[inline]
     pub fn content_disposition(&self) -> &header::ContentDisposition {
-        &self.content_disposition
+        &self.headers.content_disposition
     }
 
     /// Returns the response encoding override set by [`Self::set_content_encoding`].
@@ -379,7 +422,9 @@ impl NamedFile {
     /// to change it separately.
     #[inline]
     pub fn set_content_type(mut self, mime_type: mime::Mime) -> Self {
-        self.content_type = mime_type;
+        let headers = Arc::make_mut(&mut self.headers);
+        headers.content_type = mime_type;
+        headers.content_type_values = None;
         self.flags.remove(Flags::PREFER_UTF8);
         self
     }
@@ -391,8 +436,9 @@ impl NamedFile {
     /// change `Content-Type`.
     #[inline]
     pub fn set_content_disposition(mut self, cd: header::ContentDisposition) -> Self {
-        self.content_disposition = cd;
-        self.content_disposition_value = None;
+        let headers = Arc::make_mut(&mut self.headers);
+        headers.content_disposition = cd;
+        headers.content_disposition_value = None;
         self.flags.insert(Flags::CONTENT_DISPOSITION);
         self
     }
@@ -557,9 +603,8 @@ impl NamedFile {
             etag: self.etag.as_ref(),
             flags: &self.flags,
             status_code: self.status_code,
-            content_type: &self.content_type,
-            content_disposition: &self.content_disposition,
-            content_disposition_value: self.content_disposition_value.as_ref(),
+            headers: &self.headers,
+            content_disposition: None,
             encoding: self.encoding,
             precompressed: self.precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -585,10 +630,9 @@ pub(crate) struct Repr<'a> {
     pub(crate) etag: Option<&'a header::EntityTag>,
     pub(crate) flags: &'a Flags,
     pub(crate) status_code: StatusCode,
-    pub(crate) content_type: &'a mime::Mime,
-    pub(crate) content_disposition: &'a header::ContentDisposition,
-    /// The formatted `content_disposition`, if it is known.
-    pub(crate) content_disposition_value: Option<&'a HeaderValue>,
+    pub(crate) headers: &'a FileHeaders,
+    /// Replaces `headers.content_disposition` and its formatted value.
+    pub(crate) content_disposition: Option<&'a header::ContentDisposition>,
     pub(crate) encoding: Option<ContentEncoding>,
     pub(crate) precompressed: Option<ContentEncoding>,
     pub(crate) read_mode_threshold: u64,
@@ -601,21 +645,31 @@ impl Repr<'_> {
         if !self.flags.contains(Flags::CONTENT_DISPOSITION) {
             return;
         }
-        if let Some(value) = self.content_disposition_value {
-            resp.header(http::header::CONTENT_DISPOSITION, value.clone());
-        } else {
-            resp.header(
+        let headers = self.headers;
+        match (self.content_disposition, &headers.content_disposition_value) {
+            (Some(cd), _) => resp.header(http::header::CONTENT_DISPOSITION, cd.to_string()),
+            (None, Some(value)) => resp.header(http::header::CONTENT_DISPOSITION, value.clone()),
+            (None, None) => resp.header(
                 http::header::CONTENT_DISPOSITION,
-                self.content_disposition.to_string(),
-            );
-        }
+                headers.content_disposition.to_string(),
+            ),
+        };
     }
 
-    fn content_type_value(&self) -> String {
-        if self.flags.contains(Flags::PREFER_UTF8) {
-            utf8_text(self.content_type).map_or_else(|| self.content_type.to_string(), String::from)
+    /// Adds `Content-Type` to `resp`, with a UTF-8 charset if it is preferred.
+    fn add_content_type(&self, resp: &mut web::HttpResponseBuilder) {
+        let ct = &self.headers.content_type;
+        let prefer_utf8 = self.flags.contains(Flags::PREFER_UTF8);
+        if let Some(values) = &self.headers.content_type_values {
+            let value = match values.utf8 {
+                Some(ref utf8) if prefer_utf8 => utf8,
+                _ => &values.plain,
+            };
+            resp.header(http::header::CONTENT_TYPE, value.clone());
+        } else if let Some(utf8) = utf8_text(ct).filter(|_| prefer_utf8) {
+            resp.header(http::header::CONTENT_TYPE, HeaderValue::from_static(utf8));
         } else {
-            self.content_type.to_string()
+            resp.header(http::header::CONTENT_TYPE, ct.to_string());
         }
     }
 }
@@ -631,7 +685,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
         if let Some(enc) = repr.precompressed {
             resp.header(http::header::CONTENT_ENCODING, enc.as_str());
         }
-        resp.header(http::header::CONTENT_TYPE, repr.content_type_value());
+        repr.add_content_type(&mut resp);
         return match contents {
             Contents::File(file) => resp.streaming(ChunkedReadFile {
                 size: repr.md.len(),
@@ -743,7 +797,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
         resp.header(http::header::ETAG, header::ETag(etag.clone()).to_string());
     }
 
-    resp.header(http::header::CONTENT_TYPE, repr.content_type_value());
+    repr.add_content_type(&mut resp);
     resp.header(http::header::ACCEPT_RANGES, "bytes");
 
     // a 412 or 304 response takes precedence over the range request
@@ -1052,8 +1106,10 @@ where
                 etag: self.etag.clone(),
                 flags: self.flags.clone(),
                 status_code: self.status_code,
-                content_type: self.content_type.clone(),
-                content_disposition: self.content_disposition.clone(),
+                headers: Arc::new(FileHeaders::formatted(
+                    self.headers.content_type.clone(),
+                    self.headers.content_disposition.clone(),
+                )),
                 encoding: self.encoding,
                 precompressed: self.precompressed,
                 read_mode_threshold: self.read_mode_threshold,
@@ -1069,11 +1125,18 @@ struct NamedFileConfig {
     etag: Option<header::EntityTag>,
     flags: Flags,
     status_code: StatusCode,
-    content_type: mime::Mime,
-    content_disposition: header::ContentDisposition,
+    /// Formatted once and shared by every reopened file.
+    headers: Arc<FileHeaders>,
     encoding: Option<ContentEncoding>,
     precompressed: Option<ContentEncoding>,
     read_mode_threshold: u64,
+}
+
+/// Reopens the file of a [`NamedFile`] service and serves it with `headers`.
+fn reopen(path: PathBuf, headers: Arc<FileHeaders>) -> io::Result<NamedFile> {
+    let file = File::open(&path)?;
+    let md = file.metadata()?;
+    Ok(NamedFile::from_parts(path, file, md, headers))
 }
 
 /// The request-handling service created by the [`NamedFile`] service factory.
@@ -1099,15 +1162,15 @@ where
         }
 
         let cfg = &*self.config;
+        let (path, headers) = (cfg.path.clone(), cfg.headers.clone());
         let opened = if cfg.flags.contains(Flags::POOL_OPEN) {
-            let path = cfg.path.clone();
-            match web::block(move || NamedFile::open(path)).await {
+            match web::block(move || reopen(path, headers)).await {
                 Ok(file) => Ok(file),
                 Err(BlockingError::Error(e)) => Err(e),
                 Err(BlockingError::Canceled) => Err(io::Error::other("Operation is canceled")),
             }
         } else {
-            NamedFile::open(&cfg.path)
+            reopen(path, headers)
         };
         let mut file = match opened {
             Ok(file) => file,
@@ -1117,8 +1180,6 @@ where
         file.etag.clone_from(&cfg.etag);
         file.flags = cfg.flags.clone();
         file.status_code = cfg.status_code;
-        file.content_type = cfg.content_type.clone();
-        file.content_disposition = cfg.content_disposition.clone();
         file.encoding = cfg.encoding;
         file.precompressed = cfg.precompressed;
         file.read_mode_threshold = cfg.read_mode_threshold;
@@ -1193,37 +1254,54 @@ mod tests {
         assert_eq!(file.content_encoding(), Some(ContentEncoding::Gzip));
     }
 
-    /// STATEMENT: `set_content_disposition` replaces a formatted `Content-Disposition`
-    /// value from the metadata cache, so the new disposition is served.
+    /// STATEMENT: `set_content_type` and `set_content_disposition` replace the formatted
+    /// values of headers shared with a metadata cache entry, so the new headers are served.
     ///
     /// HOW:
-    /// - Open `a.txt` and give it the formatted value of its default disposition,
-    ///   `inline; filename="a.txt"`.
-    /// - Set an `attachment` disposition named `b.txt` and check the response has
-    ///   `attachment; filename="b.txt"`.
+    /// - Format the default headers of `a.txt` once and open the file with them.
+    /// - Set `text/xml` and an `attachment` disposition named `b.txt` and check the
+    ///   response has `text/xml` and `attachment; filename="b.txt"`.
+    /// - Open the file again with the same headers and check the response still has
+    ///   `text/plain; charset=utf-8` and `inline; filename="a.txt"` (copy on write).
     #[ntex::test]
-    async fn set_content_disposition_replaces_formatted_value() {
+    async fn setters_replace_formatted_values() {
+        use ntex::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.txt");
         std::fs::write(&path, b"a").unwrap();
-        let mut file = NamedFile::open(&path).unwrap();
-        let value = HeaderValue::try_from(file.content_disposition().to_string()).unwrap();
-        assert_eq!(value.to_str().unwrap(), "inline; filename=\"a.txt\"");
-        file.use_content_disposition_value(Some(value));
+        let (ct, cd) = content_type_and_disposition(&path).unwrap();
+        let headers = Arc::new(FileHeaders::formatted(ct, cd));
+        let open = || reopen(path.clone(), headers.clone()).unwrap();
+        let req = TestRequest::default().to_http_request();
+        let get = |resp: &HttpResponse, name| {
+            resp.headers()
+                .get(name)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
 
         let cd = header::ContentDisposition {
             disposition: header::DispositionType::Attachment,
             parameters: vec![header::DispositionParam::Filename("b.txt".into())],
         };
-        let req = TestRequest::default().to_http_request();
-        let resp = file.set_content_disposition(cd).into_response(&req);
+        let resp = open()
+            .set_content_type(mime::TEXT_XML)
+            .set_content_disposition(cd)
+            .into_response(&req);
+        assert_eq!(get(&resp, CONTENT_TYPE), "text/xml");
         assert_eq!(
-            resp.headers()
-                .get(http::header::CONTENT_DISPOSITION)
-                .unwrap()
-                .to_str()
-                .unwrap(),
+            get(&resp, CONTENT_DISPOSITION),
             "attachment; filename=\"b.txt\""
+        );
+
+        let resp = open().into_response(&req);
+        assert_eq!(get(&resp, CONTENT_TYPE), "text/plain; charset=utf-8");
+        assert_eq!(
+            get(&resp, CONTENT_DISPOSITION),
+            "inline; filename=\"a.txt\""
         );
     }
 

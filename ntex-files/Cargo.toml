@@ -1,6 +1,6 @@
 [package]
 name = "ntex-files"
-version = "4.8.1"
+version = "4.8.2"
 authors = ["ntex contributors <team@ntex.rs>"]
 description = "Static files support for ntex web."
 readme = "README.md"
@@ -29,7 +29,6 @@ log = { workspace = true }
 mime = { workspace = true }
 mime_guess = { workspace = true }
 percent-encoding = { workspace = true }
-regex = { workspace = true }
 thiserror = { workspace = true }
 v_htmlescape = { workspace = true }
 v_html5escape = { workspace = true }
