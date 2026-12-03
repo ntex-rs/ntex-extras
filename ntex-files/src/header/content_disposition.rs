@@ -409,8 +409,10 @@ impl fmt::Display for DispositionType {
 
 impl fmt::Display for DispositionParam {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // All ASCII control characters (0-30, 127) including horizontal tab, double quote, and
-        // backslash should be escaped in quoted-string (i.e. "foobar").
+        // Control characters (octets 0 - 31 and 127) except horizontal tab, double quote, and
+        // backslash are escaped in quoted-string (i.e. "foobar"); horizontal tab is valid
+        // unescaped. RFC 7230 §3.2.6 allows no other control character in a header value,
+        // escaped or not, so a value with one formats but cannot be sent.
         //
         // Ref: RFC 6266 §4.1 -> RFC 2616 §3.6
         //
@@ -471,13 +473,13 @@ impl fmt::Display for DispositionParam {
     }
 }
 
-/// Writes `value` as a quoted-string, prefixing each byte of
-/// `[\x00-\x08\x10-\x1F\x7F"\\]` with a backslash.
+/// Writes `value` as a quoted-string, prefixing `"`, `\` and every control byte except
+/// horizontal tab with a backslash.
 fn fmt_quoted(f: &mut fmt::Formatter, value: &str) -> fmt::Result {
     f.write_str("\"")?;
     let mut start = 0;
     for (i, b) in value.bytes().enumerate() {
-        if matches!(b, 0x00..=0x08 | 0x10..=0x1F | 0x7F | b'"' | b'\\') {
+        if matches!(b, 0x00..=0x08 | 0x0A..=0x1F | 0x7F | b'"' | b'\\') {
             // `i` is a char boundary: every escaped byte is ASCII.
             f.write_str(&value[start..i])?;
             f.write_str("\\")?;
@@ -490,9 +492,25 @@ fn fmt_quoted(f: &mut fmt::Formatter, value: &str) -> fmt::Result {
 
 impl fmt::Display for ContentDisposition {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.disposition)?;
+        WithType(&self.disposition, &self.parameters).fmt(f)
+    }
+}
 
-        for param in &self.parameters {
+impl ContentDisposition {
+    /// Formats this header with the type `disposition` instead of its own.
+    pub(crate) fn to_string_with_type(&self, disposition: &DispositionType) -> String {
+        WithType(disposition, &self.parameters).to_string()
+    }
+}
+
+/// A `Content-Disposition` value of a type and its parameters.
+struct WithType<'a>(&'a DispositionType, &'a [DispositionParam]);
+
+impl fmt::Display for WithType<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+
+        for param in self.1 {
             write!(f, "; {}", param)?;
         }
 
@@ -673,8 +691,10 @@ mod tests {
     /// STATEMENT: Formatting escapes quoted filenames and unknown values reversibly.
     ///
     /// HOW:
-    /// - Format headers containing Unicode, quotes, backslashes, separators, and control bytes.
-    /// - Check the escaped representation and that parsing recovers every original parameter.
+    /// - Format headers containing Unicode, quotes, backslashes, separators, and control bytes
+    ///   (`\0`, 0x01, `\n`, 0x0F, 0x1F, DEL and a horizontal tab).
+    /// - Check that every control byte except the tab is escaped, the tab is written raw, and
+    ///   parsing recovers every original parameter.
     #[test]
     fn formatted_parameters_escape_and_round_trip() {
         for disposition in [
@@ -686,12 +706,17 @@ mod tests {
                 parameters: vec![
                     DispositionParam::Name("upload".into()),
                     DispositionParam::Filename("café\\\";notes.txt".into()),
-                    DispositionParam::Unknown("comment".into(), "a\0\u{1}\u{1f}\u{7f}\\\"b".into()),
+                    DispositionParam::Unknown(
+                        "comment".into(),
+                        "a\0\u{1}\n\u{f}\u{1f}\u{7f}\t\\\"b".into(),
+                    ),
                 ],
             };
             let rendered = original.to_string();
             assert!(rendered.contains(r#"filename="café\\\";notes.txt""#));
-            assert!(rendered.contains("comment=\"a\\\0\\\u{1}\\\u{1f}\\\u{7f}\\\\\\\"b\""));
+            assert!(
+                rendered.contains("comment=\"a\\\0\\\u{1}\\\n\\\u{f}\\\u{1f}\\\u{7f}\t\\\\\\\"b\"")
+            );
             assert_eq!(
                 ContentDisposition::parse_header(&Raw::from(rendered)).unwrap(),
                 original
