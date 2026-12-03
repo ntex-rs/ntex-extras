@@ -1,5 +1,13 @@
 # Changes
 
+## [4.8.2] - 2026-12-03
+
+* The `Files` metadata cache keeps the formatted `Content-Type` header values of each file and shares its headers with the files opened from it
+
+* A `NamedFile` service formats its `Content-Type` and `Content-Disposition` header values once
+
+* Format quoted `Content-Disposition` parameters without `regex`; the `regex` dependency is removed
+
 ## [4.8.1] - 2026-12-03
 
 * The `Files` metadata cache keeps the formatted `Content-Disposition` header value of each file

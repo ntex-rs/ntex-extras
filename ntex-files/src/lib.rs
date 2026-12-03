@@ -954,19 +954,14 @@ where
             .mime_override
             .as_ref()
             .map(|mime_override| mime_override(&headers.content_type.type_()));
-        let overridden;
-        let (content_disposition, content_disposition_value) = match disposition {
+        let overridden = match disposition {
             Some(disposition) if disposition != headers.content_disposition.disposition => {
-                overridden = header::ContentDisposition {
+                Some(header::ContentDisposition {
                     disposition,
                     parameters: headers.content_disposition.parameters.clone(),
-                };
-                (&overridden, None)
+                })
             }
-            _ => (
-                &headers.content_disposition,
-                headers.content_disposition_value.as_ref(),
-            ),
+            _ => None,
         };
         let repr = named::Repr {
             md: &md,
@@ -974,9 +969,8 @@ where
             etag: None,
             flags: &self.file_flags,
             status_code: StatusCode::OK,
-            content_type: &headers.content_type,
-            content_disposition,
-            content_disposition_value,
+            headers: &headers,
+            content_disposition: overridden.as_ref(),
             encoding: None,
             precompressed,
             read_mode_threshold: self.read_mode_threshold,
@@ -1081,7 +1075,7 @@ where
             Ok(Target::File(mut named_file)) => {
                 if let Some(ref mime_override) = self.mime_override {
                     named_file
-                        .set_disposition_type(mime_override(&named_file.content_type.type_()));
+                        .set_disposition_type(mime_override(&named_file.content_type().type_()));
                 }
 
                 named_file.flags = self.file_flags.clone();
@@ -1496,15 +1490,7 @@ struct Hit {
     bytes: Bytes,
     precompressed: Option<ContentEncoding>,
     validators: Arc<named::Validators>,
-    headers: Arc<FileHeaders>,
-}
-
-/// Default `Content-Type` and `Content-Disposition` of a [`CachedFile`].
-struct FileHeaders {
-    content_type: mime::Mime,
-    content_disposition: header::ContentDisposition,
-    /// Formatted `content_disposition`, `None` if it is not a valid header value.
-    content_disposition_value: Option<HeaderValue>,
+    headers: Arc<named::FileHeaders>,
 }
 
 /// A cached regular file, either the requested one or a precompressed sibling.
@@ -1577,7 +1563,8 @@ enum Sibling {
 /// A regular file found below a canonical base without crossing a symlink.
 struct CachedFile {
     file: Variant,
-    headers: Arc<FileHeaders>,
+    /// Default headers of the file with their formatted values.
+    headers: Arc<named::FileHeaders>,
     /// Precompressed siblings by [`sibling_index`], looked up on first use.
     siblings: [Sibling; 3],
     expires: Instant,
@@ -1632,16 +1619,10 @@ impl CachedFile {
                 headers: self.headers.clone(),
             }))),
             named::Contents::File(file) => {
-                let mut file = NamedFile::from_parts(
-                    self.file.path.clone(),
-                    file,
-                    md,
-                    self.headers.content_type.clone(),
-                    self.headers.content_disposition.clone(),
-                );
+                let mut file =
+                    NamedFile::from_parts(self.file.path.clone(), file, md, self.headers.clone());
                 file.precompressed = precompressed;
                 file.use_validators(validators);
-                file.use_content_disposition_value(self.headers.content_disposition_value.clone());
                 Some(Target::File(Box::new(file)))
             }
         }
@@ -1713,14 +1694,12 @@ impl MetaCache {
     ) -> Option<Target> {
         let now = ntex::time::now();
         let (content_type, content_disposition) = named::content_type_and_disposition(path).ok()?;
-        let content_disposition_value = HeaderValue::try_from(content_disposition.to_string()).ok();
         let mut entry = CachedFile {
             file: Variant::new(path.to_path_buf(), file_id(md)?),
-            headers: Arc::new(FileHeaders {
+            headers: Arc::new(named::FileHeaders::formatted(
                 content_type,
                 content_disposition,
-                content_disposition_value,
-            }),
+            )),
             siblings: [Sibling::Unknown, Sibling::Unknown, Sibling::Unknown],
             expires: now + self.ttl,
         };
@@ -4624,6 +4603,52 @@ mod tests {
             let resp = test::call_service(&uncached, req).await;
             let expected = format!("{expected}; filename=\"{name}\"");
             assert_eq!(disposition(&resp).as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    /// STATEMENT: A metadata cache entry serves the `Content-Type` of each service sharing
+    /// it, with or without the UTF-8 charset by the service's `prefer_utf8`, whether the
+    /// body is served from memory or read from disk.
+    ///
+    /// HOW:
+    /// - For a service with the content cache (bodies from memory) and one without it
+    ///   (bodies read from disk), make a clone with `prefer_utf8(false)` that shares the
+    ///   cache.
+    /// - Request `a.txt` and `b.xml` twice from each service and clone, alternating, and
+    ///   check `a.txt` is `text/plain; charset=utf-8` from the service and `text/plain`
+    ///   from the clone, `b.xml` is `text/xml` from both, and the body is in memory only
+    ///   with the content cache.
+    /// - Check the cache holds 2 entries.
+    #[cfg(unix)]
+    #[ntex::test]
+    async fn metadata_cache_keeps_content_type() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.txt"), "text").unwrap();
+        fs::write(root.path().join("b.xml"), "<b/>").unwrap();
+        let content_type = |resp: &http::Response| {
+            resp.headers()
+                .get(http::header::CONTENT_TYPE)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+
+        let memory = Files::new("/", root.path()).content_min_age(Duration::ZERO);
+        let disk = Files::new("/", root.path()).content_cache(0, 0);
+        for (files, from_memory) in [(memory, true), (disk, false)] {
+            let srv = test::init_service(App::new().service(files.clone())).await;
+            let plain =
+                test::init_service(App::new().service(files.clone().prefer_utf8(false))).await;
+            for _ in 0..2 {
+                for (srv, txt) in [(&srv, "text/plain; charset=utf-8"), (&plain, "text/plain")] {
+                    for (name, expected) in [("a.txt", txt), ("b.xml", "text/xml")] {
+                        let req = TestRequest::with_uri(&format!("/{name}")).to_request();
+                        let resp = test::call_service(srv, req).await;
+                        assert_eq!(resp.status(), StatusCode::OK);
+                        assert_eq!(in_memory(&resp), from_memory);
+                        assert_eq!(content_type(&resp).as_deref(), Some(expected));
+                    }
+                }
+            }
+            assert_eq!(cached(&files), 2);
         }
     }
 

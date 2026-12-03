@@ -10,9 +10,7 @@ use super::error;
 use super::parsing::{self, ExtendedValue};
 use super::{Header, RawLike};
 use crate::standard_header;
-use regex::Regex;
 use std::fmt;
-use std::sync::LazyLock;
 
 /// The intended processing of an HTTP body or multipart field.
 ///
@@ -446,20 +444,20 @@ impl fmt::Display for DispositionParam {
         //
         // See also comments in test_from_raw_unnecessary_percent_decode.
 
-        static RE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("[\x00-\x08\x10-\x1F\x7F\"\\\\]").unwrap());
-
         match self {
             DispositionParam::Name(value) => {
-                write!(f, "name=\"{}\"", RE.replace_all(value, "\\$0").as_ref())
+                f.write_str("name=")?;
+                fmt_quoted(f, value)
             }
 
             DispositionParam::Filename(value) => {
-                write!(f, "filename=\"{}\"", RE.replace_all(value, "\\$0").as_ref())
+                f.write_str("filename=")?;
+                fmt_quoted(f, value)
             }
 
             DispositionParam::Unknown(name, value) => {
-                write!(f, "{}=\"{}\"", name, RE.replace_all(value, "\\$0").as_ref())
+                write!(f, "{}=", name)?;
+                fmt_quoted(f, value)
             }
 
             DispositionParam::FilenameExt(ext_value) => {
@@ -471,6 +469,23 @@ impl fmt::Display for DispositionParam {
             }
         }
     }
+}
+
+/// Writes `value` as a quoted-string, prefixing each byte of
+/// `[\x00-\x08\x10-\x1F\x7F"\\]` with a backslash.
+fn fmt_quoted(f: &mut fmt::Formatter, value: &str) -> fmt::Result {
+    f.write_str("\"")?;
+    let mut start = 0;
+    for (i, b) in value.bytes().enumerate() {
+        if matches!(b, 0x00..=0x08 | 0x10..=0x1F | 0x7F | b'"' | b'\\') {
+            // `i` is a char boundary: every escaped byte is ASCII.
+            f.write_str(&value[start..i])?;
+            f.write_str("\\")?;
+            start = i;
+        }
+    }
+    f.write_str(&value[start..])?;
+    f.write_str("\"")
 }
 
 impl fmt::Display for ContentDisposition {
