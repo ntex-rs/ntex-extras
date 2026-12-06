@@ -1,5 +1,9 @@
 # Changes
 
+## [4.8.3] - 2026-12-06
+
+* Negotiate precompressed file encodings without heap allocations
+
 ## [4.8.2] - 2026-12-03
 
 * The `Files` metadata cache keeps the formatted `Content-Type` header values of each file and shares its headers with the files opened from it

@@ -1018,10 +1018,10 @@ where
         let redirect = self.redirect_to_slash
             && (self.index.is_some() || self.show_index)
             && !req.path().ends_with('/');
-        let encodings = if self.try_compressed {
+        let (encodings, count) = if self.try_compressed {
             accepted_encodings(req.headers())
         } else {
-            Vec::new()
+            (PRECOMPRESSED, 0)
         };
         let opts = ResolveOpts {
             canonical: self.canonical,
@@ -1040,7 +1040,7 @@ where
                     index.as_deref(),
                     redirect,
                     opts,
-                    &encodings,
+                    &encodings[..count],
                     None,
                 )
             })
@@ -1057,7 +1057,7 @@ where
                 self.index.as_deref(),
                 redirect,
                 opts,
-                &encodings,
+                &encodings[..count],
                 self.cache.as_deref(),
             )
         };
@@ -1712,8 +1712,8 @@ impl MetaCache {
 ///
 /// Entries are ranked by `q`, ties follow [`PRECOMPRESSED`]. `*` covers encodings
 /// that are not listed, and `q=0` or a malformed `q` excludes an encoding.
-fn accepted_encodings(headers: &HeaderMap) -> Vec<ContentEncoding> {
-    let mut listed: Vec<(ContentEncoding, u16)> = Vec::new();
+fn accepted_encodings(headers: &HeaderMap) -> ([ContentEncoding; PRECOMPRESSED.len()], usize) {
+    let mut listed = [None; PRECOMPRESSED.len()];
     let mut wildcard = None;
     let items = headers
         .get_all(ACCEPT_ENCODING)
@@ -1732,24 +1732,21 @@ fn accepted_encodings(headers: &HeaderMap) -> Vec<ContentEncoding> {
             .unwrap_or(0);
         if name == "*" {
             wildcard.get_or_insert(q);
-        } else if let Ok(enc) = name.parse::<ContentEncoding>() {
-            listed.push((enc, q));
+        } else if let Ok(
+            enc @ (ContentEncoding::Br | ContentEncoding::Zstd | ContentEncoding::Gzip),
+        ) = name.parse()
+        {
+            listed[sibling_index(enc)].get_or_insert(q);
         }
     }
 
-    let mut accepted: Vec<_> = PRECOMPRESSED
-        .into_iter()
-        .filter_map(|enc| {
-            let q = listed
-                .iter()
-                .find(|(e, _)| *e == enc)
-                .map(|(_, q)| *q)
-                .or(wildcard)?;
-            (q > 0).then_some((enc, q))
-        })
-        .collect();
-    accepted.sort_by_key(|(_, q)| cmp::Reverse(*q));
-    accepted.into_iter().map(|(enc, _)| enc).collect()
+    let quality = listed.map(|q| q.or(wildcard).unwrap_or(0));
+    let mut accepted = PRECOMPRESSED;
+    accepted.sort_unstable_by_key(|&enc| {
+        let i = sibling_index(enc);
+        (cmp::Reverse(quality[i]), i)
+    });
+    (accepted, quality.iter().filter(|&&q| q > 0).count())
 }
 
 /// Parses an RFC 9110 `qvalue` into thousandths.
@@ -3259,6 +3256,12 @@ mod tests {
             (Some("gzip;q=0.5, *;q=0"), "gzip-bytes", Some("gzip")),
             (Some("zstd, identity"), "plain", None),
             (Some("gzip;q=bogus, br;q=0"), "plain", None),
+            (Some("br;q=0, br, *;q=0, *"), "plain", None),
+            (
+                Some("identity;q=0, deflate;q=0, X-GZIP"),
+                "gzip-bytes",
+                Some("gzip"),
+            ),
         ] {
             let resp = test::call_service(&srv, get("/app.js", accept)).await;
             assert_eq!(resp.status(), StatusCode::OK, "{accept:?}");
