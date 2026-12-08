@@ -1,8 +1,10 @@
 # Changes
 
-## [4.8.5] - Unreleased
+## [4.8.5] - 2026-12-08
 
 * Serve files from the content cache with one fewer allocation per request.
+
+* Borrow single-component request paths that need no decoding instead of allocating a `PathBuf`.
 
 ## [4.8.4] - 2026-12-08
 

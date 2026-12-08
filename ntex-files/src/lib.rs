@@ -30,6 +30,7 @@
 //! `.`, and confines resolved paths to its base directory unless
 //! [`Files::follow_symlinks`] is enabled. See [`NamedFile::into_response`] for
 //! response headers and status codes.
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{DirEntry, File, Metadata};
@@ -41,7 +42,7 @@ use futures::{Future, Stream, future::FutureExt, future::LocalBoxFuture};
 use mime_guess::from_ext;
 use ntex::error::{Failure, IntoFailure};
 use ntex::http::header::{ACCEPT_ENCODING, ContentEncoding, HeaderMap, HeaderValue, VARY};
-use ntex::http::{Method, Payload, RequestHead, StatusCode, error::BlockingError};
+use ntex::http::{Method, RequestHead, StatusCode, error::BlockingError};
 use ntex::router::{ResourceDef, ResourcePath};
 use ntex::service::boxed::{self, BoxService, BoxServiceFactory};
 use ntex::time::Millis;
@@ -50,7 +51,7 @@ use ntex::util::{Bytes, BytesMut};
 use ntex::web::dev::{WebServiceConfig, WebServiceFactory};
 use ntex::web::error::{WebError, WebResponseError};
 use ntex::web::guard::Guard;
-use ntex::web::{self, FromRequest, HttpRequest, HttpResponse, State, WebRequest, WebResponse};
+use ntex::web::{self, HttpRequest, HttpResponse, State, WebRequest, WebResponse};
 use ntex::{Ctx, IntoServiceFactory, Service, ServiceFactory};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
@@ -1015,13 +1016,13 @@ where
             return Ok(req.error_response(ctx.st(), &FilesError::MethodNotAllowed));
         }
 
-        let real_path = match PathBufWrp::get_pathbuf(req.match_info().path(), self.hidden_files) {
+        let real_path = match parse_path(req.match_info().path(), self.hidden_files) {
             Ok(item) => item,
             Err(e) => return Ok(req.error_response(ctx.st(), &FilesError::from(e))),
         };
 
         if let Some(filter) = &self.path_filter
-            && !filter(&real_path.0, req.head())
+            && !filter(&real_path, req.head())
         {
             let e = io::Error::new(io::ErrorKind::NotFound, "Path is filtered");
             return self.handle_io_error(e, req, ctx).await;
@@ -1046,7 +1047,7 @@ where
             let target = if self.file_flags.contains(named::Flags::POOL_OPEN) {
                 let directory = self.directory.clone();
                 let index = self.index.clone();
-                let path = real_path.0;
+                let path = real_path.into_owned();
                 let target = web::block(move || {
                     resolve(
                         &directory,
@@ -1067,7 +1068,7 @@ where
             } else {
                 resolve(
                     &self.directory,
-                    &real_path.0,
+                    &real_path,
                     self.index.as_deref(),
                     redirect,
                     opts,
@@ -1811,54 +1812,45 @@ fn is_hidden(directory: &Path, path: &Path) -> bool {
     })
 }
 
-#[derive(Debug)]
-struct PathBufWrp(PathBuf);
-
-impl PathBufWrp {
-    /// Parses a request path; `hidden` allows dot-prefixed segments.
-    fn get_pathbuf(path: &str, hidden: bool) -> Result<Self, UriSegmentError> {
-        let mut buf = PathBuf::new();
-        for segment in path.split('/') {
-            if segment == ".." {
-                buf.pop();
-                continue;
-            }
-
-            // validate the decoded segment, encoded characters must not bypass checks
-            let segment = <Url as ResourcePath>::unquote(segment);
-            if segment.starts_with('.') && (!hidden || is_dot_segment(&segment)) {
-                return Err(UriSegmentError::BadStart('.'));
-            } else if segment.starts_with('*') {
-                return Err(UriSegmentError::BadStart('*'));
-            } else if segment.ends_with(':') {
-                return Err(UriSegmentError::BadEnd(':'));
-            } else if segment.ends_with('>') {
-                return Err(UriSegmentError::BadEnd('>'));
-            } else if segment.ends_with('<') {
-                return Err(UriSegmentError::BadEnd('<'));
-            } else if segment.is_empty() {
-                continue;
-            } else if segment.contains('/') {
-                return Err(UriSegmentError::BadChar('/'));
-            } else if segment.contains('\0') {
-                return Err(UriSegmentError::BadChar('\0'));
-            } else if cfg!(windows) && segment.contains('\\') {
-                return Err(UriSegmentError::BadChar('\\'));
-            } else {
-                buf.push(segment.as_ref())
-            }
+/// Parses a request path, borrowing a plain filename. `hidden` allows dot-prefixed segments.
+fn parse_path(path: &str, hidden: bool) -> Result<Cow<'_, Path>, UriSegmentError> {
+    let mut buf = Cow::Borrowed(Path::new(""));
+    for segment in path.split('/') {
+        if segment == ".." {
+            buf.to_mut().pop();
+            continue;
         }
 
-        Ok(PathBufWrp(buf))
+        // Validate the decoded segment before borrowing it or adding it to the path.
+        let segment = <Url as ResourcePath>::unquote(segment);
+        if segment.starts_with('.') && (!hidden || is_dot_segment(&segment)) {
+            return Err(UriSegmentError::BadStart('.'));
+        } else if segment.starts_with('*') {
+            return Err(UriSegmentError::BadStart('*'));
+        } else if segment.ends_with(':') {
+            return Err(UriSegmentError::BadEnd(':'));
+        } else if segment.ends_with('>') {
+            return Err(UriSegmentError::BadEnd('>'));
+        } else if segment.ends_with('<') {
+            return Err(UriSegmentError::BadEnd('<'));
+        } else if segment.is_empty() {
+            continue;
+        } else if segment.contains('/') {
+            return Err(UriSegmentError::BadChar('/'));
+        } else if segment.contains('\0') {
+            return Err(UriSegmentError::BadChar('\0'));
+        } else if cfg!(windows) && segment.contains('\\') {
+            return Err(UriSegmentError::BadChar('\\'));
+        } else if buf.as_os_str().is_empty() {
+            buf = match segment {
+                Cow::Borrowed(name) => Cow::Borrowed(Path::new(name)),
+                Cow::Owned(name) => Cow::Owned(PathBuf::from(name)),
+            };
+        } else {
+            buf.to_mut().push(segment.as_ref());
+        }
     }
-}
-
-impl<St> FromRequest<St> for PathBufWrp {
-    type Error = UriSegmentError;
-
-    async fn from_request(_: &St, req: &HttpRequest, _: &mut Payload) -> Result<Self, Self::Error> {
-        PathBufWrp::get_pathbuf(req.match_info().path(), false)
-    }
+    Ok(buf)
 }
 
 /// Reports whether a decoded segment is `.` or `..`, which must not reach the filesystem.
@@ -3807,35 +3799,59 @@ mod tests {
     //         assert_eq!(response.status(), StatusCode::OK);
     //     }
 
-    #[ntex::test]
-    async fn test_path_buf() {
+    /// STATEMENT: Request paths reject disallowed names and normalize separators and parents.
+    ///
+    /// HOW:
+    /// - Check the errors for forbidden first and last characters.
+    /// - Compare nested paths with a trailing slash or a literal `..` to the normalized paths.
+    #[test]
+    fn test_path_buf() {
         assert_eq!(
-            PathBufWrp::get_pathbuf("/test/.tt", false).map(|t| t.0),
+            parse_path("/test/.tt", false),
             Err(UriSegmentError::BadStart('.'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/test/*tt", false).map(|t| t.0),
+            parse_path("/test/*tt", false),
             Err(UriSegmentError::BadStart('*'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/test/tt:", false).map(|t| t.0),
+            parse_path("/test/tt:", false),
             Err(UriSegmentError::BadEnd(':'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/test/tt<", false).map(|t| t.0),
+            parse_path("/test/tt<", false),
             Err(UriSegmentError::BadEnd('<'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/test/tt>", false).map(|t| t.0),
+            parse_path("/test/tt>", false),
             Err(UriSegmentError::BadEnd('>'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/seg1/seg2/", false).unwrap().0,
+            parse_path("/seg1/seg2/", false).unwrap(),
             PathBuf::from_iter(vec!["seg1", "seg2"])
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/seg1/../seg2/", false).unwrap().0,
+            parse_path("/seg1/../seg2/", false).unwrap(),
             PathBuf::from_iter(vec!["seg2"])
+        );
+    }
+
+    /// STATEMENT: A plain filename borrows from the request, while decoding and joining
+    /// still produce the normalized relative path.
+    ///
+    /// HOW:
+    /// - Check that the filename borrows even with surrounding separators.
+    /// - Check the path after decoding a filename or joining it with a directory.
+    #[test]
+    fn parse_path_borrows_plain_filename() {
+        assert!(matches!(
+            parse_path("//reset.css/", false).unwrap(),
+            Cow::Borrowed(p) if p == Path::new("reset.css")
+        ));
+        assert_eq!(parse_path("a%20b", false).unwrap(), Path::new("a b"));
+        assert_eq!(
+            parse_path("/sub//a%20b/", false).unwrap(),
+            Path::new("sub").join("a b")
         );
     }
 
@@ -3843,28 +3859,28 @@ mod tests {
     /// bypass the traversal and hidden-file checks.
     ///
     /// HOW:
-    /// - Call `PathBufWrp::get_pathbuf` with encoded `..`, a leading `.`, `/` and NUL.
+    /// - Call `parse_path` with encoded `..`, a leading `.`, `/` and NUL.
     /// - Confirm each is rejected with the matching `UriSegmentError`.
     #[test]
     fn test_path_buf_encoded_segments() {
         assert_eq!(
-            PathBufWrp::get_pathbuf("/%2e%2e/Cargo.toml", false).map(|t| t.0),
+            parse_path("/%2e%2e/Cargo.toml", false),
             Err(UriSegmentError::BadStart('.'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/%2ehidden", false).map(|t| t.0),
+            parse_path("/%2ehidden", false),
             Err(UriSegmentError::BadStart('.'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/%2Fetc%2Fpasswd", false).map(|t| t.0),
+            parse_path("/%2Fetc%2Fpasswd", false),
             Err(UriSegmentError::BadChar('/'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/src%2F..%2F..%2FCargo.toml", false).map(|t| t.0),
+            parse_path("/src%2F..%2F..%2FCargo.toml", false),
             Err(UriSegmentError::BadChar('/'))
         );
         assert_eq!(
-            PathBufWrp::get_pathbuf("/a%00b", false).map(|t| t.0),
+            parse_path("/a%00b", false),
             Err(UriSegmentError::BadChar('\0'))
         );
     }
@@ -3886,14 +3902,14 @@ mod tests {
             ("/a/../.env", vec![".env"]),
         ] {
             assert_eq!(
-                PathBufWrp::get_pathbuf(path, true).unwrap().0,
+                parse_path(path, true).unwrap(),
                 PathBuf::from_iter(expected),
                 "{path}"
             );
         }
         for path in ["/a/./b", "/%2e/b", "/%2e%2e/Cargo.toml", "/a/.%2e"] {
             assert_eq!(
-                PathBufWrp::get_pathbuf(path, true).map(|t| t.0),
+                parse_path(path, true),
                 Err(UriSegmentError::BadStart('.')),
                 "{path}"
             );
@@ -3901,7 +3917,7 @@ mod tests {
         if cfg!(windows) {
             for path in ["/...", "/..%20", "/.%20."] {
                 assert_eq!(
-                    PathBufWrp::get_pathbuf(path, true).map(|t| t.0),
+                    parse_path(path, true),
                     Err(UriSegmentError::BadStart('.')),
                     "{path}"
                 );
