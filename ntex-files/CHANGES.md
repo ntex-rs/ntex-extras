@@ -1,5 +1,9 @@
 # Changes
 
+## [4.8.4] - 2026-12-08
+
+* Add `Files::content_cache_revalidation_interval` to recheck cached contents on demand instead of on every request (still the default).
+
 ## [4.8.3] - 2026-12-06
 
 * Negotiate precompressed file encodings without heap allocations
