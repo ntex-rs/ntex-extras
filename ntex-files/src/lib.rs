@@ -958,7 +958,6 @@ where
     /// Builds the response for a file served from the content cache.
     fn cached_response(&self, hit: Hit, req: &HttpRequest) -> HttpResponse {
         let Hit {
-            md,
             bytes,
             precompressed,
             validators,
@@ -970,8 +969,7 @@ where
             .as_ref()
             .map(|mime_override| mime_override(&headers.content_type.type_()));
         let repr = named::Repr {
-            md: &md,
-            modified: md.modified().ok(),
+            version: named::FileVersion::Cached(&validators),
             etag: None,
             flags: &self.file_flags,
             status_code: StatusCode::OK,
@@ -980,7 +978,6 @@ where
             encoding: None,
             precompressed,
             read_mode_threshold: self.read_mode_threshold,
-            validators: Some(&validators),
         };
         named::respond(&repr, named::Contents::Bytes(bytes), req)
     }
@@ -1044,90 +1041,96 @@ where
             hidden_files: self.hidden_files,
             read_mode_threshold: self.read_mode_threshold,
         };
-        let target = if self.file_flags.contains(named::Flags::POOL_OPEN) {
-            let directory = self.directory.clone();
-            let index = self.index.clone();
-            let path = real_path.0;
-            let target = web::block(move || {
+        // Drop the resolved target before awaiting the error handler.
+        let err = {
+            let target = if self.file_flags.contains(named::Flags::POOL_OPEN) {
+                let directory = self.directory.clone();
+                let index = self.index.clone();
+                let path = real_path.0;
+                let target = web::block(move || {
+                    resolve(
+                        &directory,
+                        &path,
+                        index.as_deref(),
+                        redirect,
+                        opts,
+                        &encodings[..count],
+                        None,
+                    )
+                })
+                .await;
+                match target {
+                    Ok(target) => Ok(target),
+                    Err(BlockingError::Error(e)) => Err(e),
+                    Err(BlockingError::Canceled) => Err(io::Error::other("Operation is canceled")),
+                }
+            } else {
                 resolve(
-                    &directory,
-                    &path,
-                    index.as_deref(),
+                    &self.directory,
+                    &real_path.0,
+                    self.index.as_deref(),
                     redirect,
                     opts,
                     &encodings[..count],
-                    None,
+                    self.cache.as_deref(),
                 )
-            })
-            .await;
+            };
+
             match target {
-                Ok(target) => Ok(target),
-                Err(BlockingError::Error(e)) => Err(e),
-                Err(BlockingError::Canceled) => Err(io::Error::other("Operation is canceled")),
-            }
-        } else {
-            resolve(
-                &self.directory,
-                &real_path.0,
-                self.index.as_deref(),
-                redirect,
-                opts,
-                &encodings[..count],
-                self.cache.as_deref(),
-            )
-        };
+                Ok(Target::File(mut named_file)) => {
+                    let disposition = self
+                        .mime_override
+                        .as_ref()
+                        .map(|mime_override| mime_override(&named_file.content_type().type_()));
 
-        match target {
-            Ok(Target::File(mut named_file)) => {
-                let disposition = self
-                    .mime_override
-                    .as_ref()
-                    .map(|mime_override| mime_override(&named_file.content_type().type_()));
-
-                named_file.flags = self.file_flags.clone();
-                named_file.read_mode_threshold = self.read_mode_threshold;
-                let (req, _, _) = req.into_parts();
-                let mut resp = (*named_file).into_response_with(&req, disposition.as_ref());
-                self.add_vary(&mut resp);
-                Ok(WebResponse::new(resp, req))
-            }
-            Ok(Target::Cached(hit)) => {
-                let (req, _, _) = req.into_parts();
-                let mut resp = self.cached_response(*hit, &req);
-                self.add_vary(&mut resp);
-                Ok(WebResponse::new(resp, req))
-            }
-            Ok(Target::Redirect) => {
-                let redirect_to = format!("{}/", req.path());
-                let mut resp = if self.permanent_redirect {
-                    HttpResponse::PermanentRedirect()
-                } else {
-                    HttpResponse::Found()
-                };
-                Ok(req.into_response(
-                    resp.header(http::header::LOCATION, redirect_to)
-                        .body("")
-                        .into_body(),
-                ))
-            }
-            Ok(Target::Dir(path)) => {
-                if self.show_index {
-                    let dir = Directory::new(self.directory.clone(), path);
+                    named_file.flags = self.file_flags.clone();
+                    named_file.read_mode_threshold = self.read_mode_threshold;
                     let (req, _, _) = req.into_parts();
-                    match (self.renderer)(&dir, &req) {
-                        Ok(resp) => Ok(resp),
-                        Err(e) => Ok(WebResponse::from_err(ctx.st(), &FilesError::from(e), req)),
-                    }
-                } else {
-                    Ok(WebResponse::from_err(
-                        ctx.st(),
-                        &FilesError::IsDirectory,
-                        req.into_parts().0,
-                    ))
+                    let mut resp = (*named_file).into_response_with(&req, disposition.as_ref());
+                    self.add_vary(&mut resp);
+                    return Ok(WebResponse::new(resp, req));
                 }
+                Ok(Target::Cached(hit)) => {
+                    let (req, _, _) = req.into_parts();
+                    let mut resp = self.cached_response(hit, &req);
+                    self.add_vary(&mut resp);
+                    return Ok(WebResponse::new(resp, req));
+                }
+                Ok(Target::Redirect) => {
+                    let redirect_to = format!("{}/", req.path());
+                    let mut resp = if self.permanent_redirect {
+                        HttpResponse::PermanentRedirect()
+                    } else {
+                        HttpResponse::Found()
+                    };
+                    return Ok(req.into_response(
+                        resp.header(http::header::LOCATION, redirect_to)
+                            .body("")
+                            .into_body(),
+                    ));
+                }
+                Ok(Target::Dir(path)) => {
+                    if self.show_index {
+                        let dir = Directory::new(self.directory.clone(), path);
+                        let (req, _, _) = req.into_parts();
+                        return match (self.renderer)(&dir, &req) {
+                            Ok(resp) => Ok(resp),
+                            Err(e) => {
+                                Ok(WebResponse::from_err(ctx.st(), &FilesError::from(e), req))
+                            }
+                        };
+                    } else {
+                        return Ok(WebResponse::from_err(
+                            ctx.st(),
+                            &FilesError::IsDirectory,
+                            req.into_parts().0,
+                        ));
+                    }
+                }
+                Err(e) => e,
             }
-            Err(e) => self.handle_io_error(e, req, ctx).await,
-        }
+        };
+        self.handle_io_error(err, req, ctx).await
     }
 }
 
@@ -1135,7 +1138,7 @@ where
 enum Target {
     File(Box<NamedFile>),
     /// A file served from the [`Files::content_cache`].
-    Cached(Box<Hit>),
+    Cached(Hit),
     Dir(PathBuf),
     Redirect,
 }
@@ -1496,8 +1499,6 @@ impl ContentBudget {
 
 /// A file served from the [`Files::content_cache`].
 struct Hit {
-    /// Metadata of the served file version.
-    md: Metadata,
     bytes: Bytes,
     precompressed: Option<ContentEncoding>,
     validators: Arc<named::Validators>,
@@ -1635,13 +1636,12 @@ impl CachedFile {
         let (contents, md) = variant.open(budget, read_mode_threshold, now)?;
         let validators = named::Validators::cached(&mut variant.validators, &md);
         match contents {
-            named::Contents::Bytes(bytes) => Some(Target::Cached(Box::new(Hit {
-                md,
+            named::Contents::Bytes(bytes) => Some(Target::Cached(Hit {
                 bytes,
                 precompressed,
                 validators,
                 headers: self.headers.clone(),
-            }))),
+            })),
             named::Contents::File(file) => {
                 let mut file =
                     NamedFile::from_parts(self.file.path.clone(), file, md, self.headers.clone());
