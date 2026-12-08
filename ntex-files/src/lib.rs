@@ -502,8 +502,8 @@ impl<St: State, In: 'static> Files<St, In> {
     /// a final symlink and served only if it is still the cached file, compared
     /// by device and inode; otherwise the path is resolved again. Length,
     /// modification time, and contents come from the opened file, or from the
-    /// [`Self::content_cache`] while the file is unchanged, so files rewritten or
-    /// replaced on disk are served with their new contents.
+    /// [`Self::content_cache`]. By default, the next request sees files rewritten
+    /// or replaced on disk; see [`Self::content_cache_revalidation_interval`].
     ///
     /// Until an entry expires, a precompressed sibling created after the path
     /// was cached is not served, a cached sibling is still served after the
@@ -530,7 +530,7 @@ impl<St: State, In: 'static> Files<St, In> {
     /// than [`Self::read_mode_threshold`], its status last changed at least 2
     /// seconds ago, and it fits into the remaining `max_total_size`; files that
     /// do not fit are served from disk until earlier contents are dropped. A
-    /// request for a cached file reads the file's metadata without following a
+    /// request for a cached file by default reads its metadata without following a
     /// final symlink, and is served from memory if device, inode, length,
     /// modification time, and status change time are unchanged; otherwise the
     /// file is opened as described for the metadata cache. Changes that leave
@@ -539,6 +539,21 @@ impl<St: State, In: 'static> Files<St, In> {
     pub fn content_cache(mut self, max_file_size: usize, max_total_size: usize) -> Self {
         self.content_limits.max_file = max_file_size as u64;
         self.content_limits.max_total = max_total_size as u64;
+        self.rebuild_cache()
+    }
+
+    /// Sets how long cached file contents may be served without checking the file on disk.
+    ///
+    /// Defaults to zero (check on every request). With a nonzero interval, the first
+    /// request for each representation after its deadline checks the file. Cache hits
+    /// do not extend the deadline, and no background timer runs. A replacement or
+    /// deletion can leave the old body and validators visible during the interval.
+    /// Expiry of the [`Self::metadata_cache`] entry always takes precedence.
+    ///
+    /// For five-second checks, use `content_cache_revalidation_interval(Millis(5_000))`
+    /// and set the metadata cache lifetime to at least five seconds.
+    pub fn content_cache_revalidation_interval(mut self, interval: Millis) -> Self {
+        self.content_limits.revalidation_interval = interval.into();
         self.rebuild_cache()
     }
 
@@ -1372,6 +1387,7 @@ struct ContentLimits {
     max_file: u64,
     max_total: u64,
     min_age: Duration,
+    revalidation_interval: Duration,
 }
 
 impl Default for ContentLimits {
@@ -1380,6 +1396,7 @@ impl Default for ContentLimits {
             max_file: DEFAULT_CONTENT_MAX_FILE,
             max_total: DEFAULT_CONTENT_MAX_TOTAL,
             min_age: DEFAULT_CONTENT_MIN_AGE,
+            revalidation_interval: Duration::ZERO,
         }
     }
 }
@@ -1430,6 +1447,7 @@ impl Version {
 struct Content {
     bytes: Bytes,
     version: Version,
+    recheck: Option<Box<(Instant, Metadata)>>,
     budget: Rc<ContentBudget>,
 }
 
@@ -1448,7 +1466,7 @@ struct ContentBudget {
 
 impl ContentBudget {
     /// Reads the contents of `file`, with the metadata `md`, if they may be cached.
-    fn read(self: &Rc<Self>, file: &File, md: &Metadata) -> Option<Content> {
+    fn read(self: &Rc<Self>, file: &File, md: &Metadata, now: Instant) -> Option<Content> {
         let len = md.len();
         let used = self.used.get();
         if len > self.limits.max_file || len > self.limits.max_total - used {
@@ -1469,6 +1487,8 @@ impl ContentBudget {
         Some(Content {
             bytes: buf.freeze(),
             version,
+            recheck: (!self.limits.revalidation_interval.is_zero())
+                .then(|| Box::new((now + self.limits.revalidation_interval, md.clone()))),
             budget: self.clone(),
         })
     }
@@ -1476,7 +1496,7 @@ impl ContentBudget {
 
 /// A file served from the [`Files::content_cache`].
 struct Hit {
-    /// `lstat` metadata of the file.
+    /// Metadata of the served file version.
     md: Metadata,
     bytes: Bytes,
     precompressed: Option<ContentEncoding>,
@@ -1506,17 +1526,29 @@ impl Variant {
 
     /// Returns the body and metadata of the file.
     ///
-    /// The body is the cached content if the file is unchanged, otherwise the
-    /// opened file, or its content if it can be cached. Returns `None` if the
-    /// opened file is not the cached one.
+    /// Reuses cached contents until their revalidation deadline, or if the file
+    /// checks out unchanged. Otherwise opens the file and caches it if eligible.
+    /// Returns `None` if the opened file is not the cached one.
     fn open(
         &mut self,
         budget: Option<&Rc<ContentBudget>>,
         read_mode_threshold: u64,
+        now: Instant,
     ) -> Option<(named::Contents, Metadata)> {
-        if let Some(content) = &self.content {
+        if let Some(content) = &mut self.content {
+            if let Some((deadline, md)) = content.recheck.as_deref()
+                && now < *deadline
+            {
+                return Some((named::Contents::Bytes(content.bytes.clone()), md.clone()));
+            }
             let md = self.path.symlink_metadata().ok()?;
             if Version::of(&md) == Some(content.version) {
+                if let Some(recheck) = content.recheck.as_deref_mut() {
+                    *recheck = (
+                        now + content.budget.limits.revalidation_interval,
+                        md.clone(),
+                    );
+                }
                 return Some((named::Contents::Bytes(content.bytes.clone()), md));
             }
             self.content = None;
@@ -1529,7 +1561,7 @@ impl Variant {
         }
         if let Some(budget) = budget
             && md.len() < read_mode_threshold
-            && let Some(content) = budget.read(&file, &md)
+            && let Some(content) = budget.read(&file, &md, now)
         {
             let bytes = content.bytes.clone();
             self.content = Some(Box::new(content));
@@ -1571,6 +1603,7 @@ impl CachedFile {
         encodings: &[ContentEncoding],
         budget: Option<&Rc<ContentBudget>>,
         read_mode_threshold: u64,
+        now: Instant,
     ) -> Option<Target> {
         let mut precompressed = None;
         for &enc in encodings {
@@ -1599,7 +1632,7 @@ impl CachedFile {
             Some(Sibling::Present(variant)) => variant,
             _ => &mut self.file,
         };
-        let (contents, md) = variant.open(budget, read_mode_threshold)?;
+        let (contents, md) = variant.open(budget, read_mode_threshold, now)?;
         let validators = named::Validators::cached(&mut variant.validators, &md);
         match contents {
             named::Contents::Bytes(bytes) => Some(Target::Cached(Box::new(Hit {
@@ -1662,8 +1695,10 @@ impl MetaCache {
     ) -> Option<Target> {
         let mut entries = self.entries.borrow_mut();
         let entry = entries.get_mut(rel)?;
-        if entry.expires > ntex::time::now()
-            && let Some(target) = entry.open(encodings, self.content.as_ref(), read_mode_threshold)
+        let now = ntex::time::now();
+        if entry.expires > now
+            && let Some(target) =
+                entry.open(encodings, self.content.as_ref(), read_mode_threshold, now)
         {
             return Some(target);
         }
@@ -1694,7 +1729,7 @@ impl MetaCache {
             siblings: [Sibling::Unknown, Sibling::Unknown, Sibling::Unknown],
             expires: now + self.ttl,
         };
-        let target = entry.open(encodings, self.content.as_ref(), read_mode_threshold)?;
+        let target = entry.open(encodings, self.content.as_ref(), read_mode_threshold, now)?;
 
         let mut entries = self.entries.borrow_mut();
         if entries.len() >= self.capacity && now >= self.next_sweep.get() {
@@ -4710,6 +4745,105 @@ mod tests {
         let resp = test::call_service(&srv, TestRequest::with_uri("/a.txt").to_request()).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(content_used(&files), 0);
+    }
+
+    /// STATEMENT: Hits do not move a representation's deadline. At the deadline the
+    /// file is checked, and only a successful check starts a new interval.
+    ///
+    /// HOW:
+    /// - Cache a file at time zero and read it unchanged at five seconds.
+    /// - Change its length, read just before and exactly at ten seconds, and compare
+    ///   the returned bytes and metadata with the old and new versions.
+    /// - Delete it and check that it is served until, but not at, fifteen seconds.
+    #[cfg(unix)]
+    #[test]
+    fn content_cache_revalidates_on_the_first_due_request() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("a.txt");
+        fs::write(&path, "old").unwrap();
+        let budget = Rc::new(ContentBudget {
+            limits: ContentLimits {
+                min_age: Duration::ZERO,
+                revalidation_interval: Duration::from_secs(5),
+                ..ContentLimits::default()
+            },
+            used: Cell::new(0),
+        });
+        let mut file = Variant::new(path.clone(), file_id(&path.metadata().unwrap()).unwrap());
+        let start = Instant::now();
+        let mut read = |ms| {
+            file.open(Some(&budget), u64::MAX, start + Duration::from_millis(ms))
+                .map(|(contents, md)| {
+                    let named::Contents::Bytes(bytes) = contents else {
+                        panic!("expected cached bytes")
+                    };
+                    assert_eq!(md.len(), bytes.len() as u64);
+                    bytes
+                })
+        };
+        assert_eq!(read(0).unwrap().as_ref(), b"old");
+        assert_eq!(read(5_000).unwrap().as_ref(), b"old");
+        fs::write(&path, "changed").unwrap();
+        assert_eq!(read(9_999).unwrap().as_ref(), b"old");
+        assert_eq!(read(10_000).unwrap().as_ref(), b"changed");
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read(14_999).unwrap().as_ref(), b"changed");
+        assert!(read(15_000).is_none());
+    }
+
+    /// STATEMENT: A revalidation interval applies only to the cached representation,
+    /// and never outlives its metadata cache entry.
+    ///
+    /// HOW:
+    /// - Cache a Brotli sibling, replace it, and rewrite the as-yet uncached original.
+    /// - Request the original and the sibling; check the new plain bytes but the old
+    ///   Brotli bytes and validator. Expire the entry and check the same conditional
+    ///   request now returns the replacement body.
+    #[cfg(unix)]
+    #[ntex::test]
+    async fn content_cache_revalidation_respects_variant_and_entry_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("a.txt");
+        let br = root.path().join("a.txt.br");
+        fs::write(&path, "plain").unwrap();
+        fs::write(&br, "old").unwrap();
+        let files = Files::new("/", root.path())
+            .try_compressed()
+            .content_cache_revalidation_interval(Millis(5_000))
+            .metadata_cache(2, Millis(60_000))
+            .content_min_age(Duration::ZERO);
+        let srv = test::init_service(App::new().service(files.clone())).await;
+        let compressed = || TestRequest::with_uri("/a.txt").header(ACCEPT_ENCODING, "br");
+        let resp = test::call_service(&srv, compressed().to_request()).await;
+        let etag = resp.headers().get(http::header::ETAG).unwrap().clone();
+        assert_eq!(test::read_body(resp).await.as_ref(), b"old");
+        fs::write(&path, "new plain").unwrap();
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, "replacement").unwrap();
+        fs::rename(replacement, br).unwrap();
+
+        let resp = test::call_service(&srv, TestRequest::with_uri("/a.txt").to_request()).await;
+        assert_eq!(test::read_body(resp).await.as_ref(), b"new plain");
+        let resp = test::call_service(&srv, compressed().to_request()).await;
+        assert_eq!(test::read_body(resp).await.as_ref(), b"old");
+        let conditional = || {
+            compressed()
+                .header(IF_NONE_MATCH, etag.clone())
+                .to_request()
+        };
+        let resp = test::call_service(&srv, conditional()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        let cache = files.cache.as_ref().unwrap();
+        cache
+            .entries
+            .borrow_mut()
+            .get_mut(Path::new("a.txt"))
+            .unwrap()
+            .expires = ntex::time::now();
+        let resp = test::call_service(&srv, conditional()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(test::read_body(resp).await.as_ref(), b"replacement");
     }
 
     /// STATEMENT: The content cache holds only files within its per-file limit, below the
