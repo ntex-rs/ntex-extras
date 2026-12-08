@@ -1,5 +1,9 @@
 # Changes
 
+## [4.8.5] - Unreleased
+
+* Serve files from the content cache with one fewer allocation per request.
+
 ## [4.8.4] - 2026-12-08
 
 * Add `Files::content_cache_revalidation_interval` to recheck cached contents on demand instead of on every request (still the default).

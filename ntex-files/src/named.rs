@@ -597,8 +597,10 @@ impl NamedFile {
         disposition: Option<&header::DispositionType>,
     ) -> HttpResponse {
         let repr = Repr {
-            md: &self.md,
-            modified: self.modified,
+            version: match self.validators.as_deref() {
+                Some(validators) => FileVersion::Cached(validators),
+                None => FileVersion::Metadata(&self.md, self.modified),
+            },
             etag: self.etag.as_ref(),
             flags: &self.flags,
             status_code: self.status_code,
@@ -607,7 +609,6 @@ impl NamedFile {
             encoding: self.encoding,
             precompressed: self.precompressed,
             read_mode_threshold: self.read_mode_threshold,
-            validators: self.validators.as_deref(),
         };
         respond(&repr, Contents::File(self.file), req)
     }
@@ -621,10 +622,15 @@ pub(crate) enum Contents {
     Bytes(Bytes),
 }
 
+/// Source of the length and validators for the selected file version.
+pub(crate) enum FileVersion<'a> {
+    Metadata(&'a Metadata, Option<SystemTime>),
+    Cached(&'a Validators),
+}
+
 /// Response attributes of a file version, see [`NamedFile`].
 pub(crate) struct Repr<'a> {
-    pub(crate) md: &'a Metadata,
-    pub(crate) modified: Option<SystemTime>,
+    pub(crate) version: FileVersion<'a>,
     /// A tag set with [`NamedFile::set_etag`].
     pub(crate) etag: Option<&'a header::EntityTag>,
     pub(crate) flags: &'a Flags,
@@ -636,7 +642,6 @@ pub(crate) struct Repr<'a> {
     pub(crate) encoding: Option<ContentEncoding>,
     pub(crate) precompressed: Option<ContentEncoding>,
     pub(crate) read_mode_threshold: u64,
-    pub(crate) validators: Option<&'a Validators>,
 }
 
 impl Repr<'_> {
@@ -677,6 +682,10 @@ impl Repr<'_> {
 
 /// Builds the response of [`NamedFile::into_response`] for `repr` with body `contents`.
 pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) -> HttpResponse {
+    let file_len = match repr.version {
+        FileVersion::Metadata(md, _) => md.len(),
+        FileVersion::Cached(validators) => validators.len,
+    };
     if repr.status_code != StatusCode::OK {
         let mut resp = HttpResponse::builder(repr.status_code);
         repr.add_content_disposition(&mut resp);
@@ -689,24 +698,24 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
         repr.add_content_type(&mut resp);
         return match contents {
             Contents::File(file) => resp.streaming(ChunkedReadFile {
-                size: repr.md.len(),
+                size: file_len,
                 offset: 0,
                 file: Some(file),
                 fut: None,
                 counter: 0,
-                sync: repr.md.len() < repr.read_mode_threshold,
+                sync: file_len < repr.read_mode_threshold,
             }),
             Contents::Bytes(bytes) => resp.body(bytes),
         };
     }
 
     let computed;
-    let validators = match repr.validators {
-        Some(validators) => validators,
-        None => {
+    let validators = match repr.version {
+        FileVersion::Cached(validators) => validators,
+        FileVersion::Metadata(md, modified) => {
             computed = Validators::new(
-                repr.modified,
-                repr.md,
+                modified,
+                md,
                 repr.flags.contains(Flags::ETAG) && repr.etag.is_none(),
                 repr.flags.contains(Flags::LAST_MD),
             );
@@ -808,7 +817,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
         return resp.status(StatusCode::NOT_MODIFIED).build();
     }
 
-    let mut length = repr.md.len();
+    let mut length = file_len;
     let mut offset = 0;
 
     // range requests are defined only for GET, and a range unit
@@ -838,7 +847,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
                     resp.encoding(ContentEncoding::Identity);
                     resp.header(
                         http::header::CONTENT_RANGE,
-                        format!("bytes {}-{}/{}", offset, offset + length - 1, repr.md.len()),
+                        format!("bytes {}-{}/{file_len}", offset, offset + length - 1),
                     );
                 }
             } else {
@@ -868,7 +877,7 @@ pub(crate) fn respond(repr: &Repr<'_>, contents: Contents, req: &HttpRequest) ->
                 }),
             ))
         }
-        // `length` and `offset` are within `repr.md.len()`, which is the length of `bytes`
+        // `length` and `offset` are within `file_len`, the length of `bytes`.
         Contents::Bytes(bytes) => {
             resp.body(bytes.slice(offset as usize..(offset + length) as usize))
         }
